@@ -1,0 +1,17 @@
+# Lo que NO entra al contexto de "docker build" (más rápido y sin secretos en la imagen)
+node_modules
+dist
+coverage
+*.tsbuildinfo
+src/generated
+.env
+.env.*
+docker.env
+keys
+storage
+*.pem
+*.log
+.git
+.github
+Dockerfile
+.dockerignore
