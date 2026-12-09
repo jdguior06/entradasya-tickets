@@ -8,10 +8,10 @@
 # lleva lo necesario para ejecutar y corre con un usuario sin privilegios.
 # Instrucciones completas en DOCKER.md.
 # =====================================================================
-ARG NODE_IMAGE=node:22-bookworm-slim
+
 
 # ---------------------------------------------------------------- 1) build
-FROM ${NODE_IMAGE} AS build
+FROM node:22-bookworm-slim AS build
 WORKDIR /app
 
 # Primero solo los manifiestos: si no cambian, Docker reutiliza la capa de "npm ci" (build más rápido).
@@ -24,7 +24,8 @@ COPY . .
 RUN npm run build
 
 # ---------------------------------------------------------------- 2) imagen final
-FROM ${NODE_IMAGE} AS runtime
+FROM node:22-bookworm-slim AS runtime
+RUN npm install -g npm@12.2.3 && npm cache clean --force
 ENV NODE_ENV=production \
     SERVICE_NAME=tickets \
     PORT=3005 \

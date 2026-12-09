@@ -43,7 +43,7 @@ jobs:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: tickets_user
-          POSTGRES_PASSWORD: tickets_pass
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_DB: tickets_db
         ports: ['5432:5432']
         options: >-
@@ -74,6 +74,7 @@ jobs:
       - name: Preparar el entorno de prueba
         run: |
           cp .env.example .env
+          printf 'DATABASE_URL=postgresql://tickets_user:%s@localhost:5432/tickets_db?schema=public\n' 'ci-${{ github.run_id }}-${{ github.run_attempt }}' >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/keys" "$RUNNER_TEMP/storage"
           # Llaves RS256 de un solo uso, solo para esta ejecución.
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RUNNER_TEMP/keys/jwt-private.pem" 2>/dev/null
@@ -100,7 +101,7 @@ jobs:
 
   empaquetar:
     name: Generar artifact
-    needs: verificar
+    needs: [verificar, seguridad]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -169,3 +170,86 @@ jobs:
             ls -1 paquete
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  seguridad:
+    name: Escaneres de seguridad
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v6
+
+      # ---------------------------------------------------------------
+      # SCANNER 1: TruffleHog
+      # Deteccion de secretos en archivos versionados
+      # ---------------------------------------------------------------
+
+      - name: TruffleHog - Secretos
+        shell: bash
+        run: |
+          set -o pipefail
+
+          mkdir -p /tmp/source-scan
+          git archive HEAD | tar -x -C /tmp/source-scan
+
+          docker run --rm \
+            -v /tmp/source-scan:/repo:ro \
+            trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452 \
+            filesystem /repo \
+            --no-verification \
+            --results=unverified \
+            --fail \
+            --json \
+            | jq -c '{DetectorName, SourceMetadata}'
+
+      # ---------------------------------------------------------------
+      # SCANNER 2: Checkov
+      # Analisis de seguridad del Dockerfile
+      # ---------------------------------------------------------------
+
+      - name: Checkov - Dockerfile
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/tf:ro" \
+            bridgecrew/checkov@sha256:3f1d4443b31f76a125764803a786f1370a0fe84627d531e8890b7b5d35f73511 \
+            -f /tf/Dockerfile \
+            --framework dockerfile \
+            --quiet
+
+      # ---------------------------------------------------------------
+      # Construccion de imagen
+      # ---------------------------------------------------------------
+
+      - name: Construir imagen Docker
+        id: imagen
+        if: ${{ !cancelled() }}
+        run: docker build -t entradasya-${{ env.SERVICIO }}:ci .
+
+      # ---------------------------------------------------------------
+      # Autenticacion de Docker Hub
+      # ---------------------------------------------------------------
+
+      - name: Login Docker Hub
+        id: docker_login
+        if: ${{ !cancelled() && steps.imagen.outcome == 'success' }}
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # ---------------------------------------------------------------
+      # SCANNER 3: Docker Scout
+      # Bloqueo ante vulnerabilidades criticas
+      # ---------------------------------------------------------------
+
+      - name: Docker Scout - Vulnerabilidades criticas
+        if: ${{ !cancelled() && steps.imagen.outcome == 'success' && steps.docker_login.outcome == 'success' }}
+        uses: docker/scout-action@v1
+        with:
+          command: cves
+          image: local://entradasya-${{ env.SERVICIO }}:ci
+          only-severities: critical
+          exit-code: true
+          write-comment: false
