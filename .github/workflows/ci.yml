@@ -172,6 +172,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   seguridad:
+    needs: verificar
+    permissions:
+      contents: read
+      packages: write
     name: Escaneres de seguridad
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -253,3 +257,61 @@ jobs:
           only-severities: critical
           exit-code: true
           write-comment: false
+
+      - name: Login GitHub Container Registry
+        if: ${{ success() && github.ref == 'refs/heads/development' && github.event_name != 'pull_request' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Instalar Cosign
+        if: ${{ success() && github.ref == 'refs/heads/development' && github.event_name != 'pull_request' }}
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Publicar imagen escaneada
+        id: publicar
+        if: ${{ success() && github.ref == 'refs/heads/development' && github.event_name != 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IMAGE="$REPOSITORY:$GITHUB_SHA"
+
+          docker tag "entradasya-$SERVICIO:ci" "$IMAGE"
+          docker push "$IMAGE" | tee /tmp/push.log
+
+          DIGEST=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' /tmp/push.log | tail -n 1)
+          test -n "$DIGEST"
+
+          mkdir -p firma
+          echo "$REPOSITORY@$DIGEST" > firma/image-reference.txt
+          echo "image=$REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Firmar imagen con Cosign
+        if: ${{ success() && steps.publicar.outcome == 'success' }}
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          IMAGE: ${{ steps.publicar.outputs.image }}
+        run: |
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE"
+
+      - name: Verificar firma Cosign
+        if: ${{ success() && steps.publicar.outcome == 'success' }}
+        env:
+          IMAGE: ${{ steps.publicar.outputs.image }}
+        run: |
+          set -o pipefail
+          cosign verify --key cosign.pub "$IMAGE" | tee firma/verification.json
+          echo "Firma verificada correctamente"
+
+      - name: Guardar evidencia de firma
+        if: ${{ success() && steps.publicar.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: imagen-firmada-${{ env.SERVICIO }}
+          path: firma/
+          if-no-files-found: error
+          retention-days: 30
